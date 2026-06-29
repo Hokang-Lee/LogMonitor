@@ -150,6 +150,7 @@ class AcceptRecord:
     inbox_seen:         bool = False   # C:\mail\inbox\*\BxxxxxxX.MSG が存在したか
     recv_354_seen:      bool = False   # receivelog に354行が存在したか（欠損記録用）
     recv_missing_logged: bool = False  # recv_missing を既にINFO出力済みか
+    recv_alert_logged: bool = False    # RECV_ALERT を既にWARNING出力済みか
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -162,12 +163,23 @@ class AcceptRecord:
 # 発生しないよう、CreateFileW で FILE_SHARE_WRITE を明示して開く。
 
 _kernel32 = ctypes.windll.kernel32
+_kernel32.CreateFileW.restype = ctypes.c_void_p
+_kernel32.CreateFileW.argtypes = (
+    ctypes.c_wchar_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+    ctypes.c_uint32,
+    ctypes.c_uint32,
+    ctypes.c_void_p,
+)
+_kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
 
 GENERIC_READ        = 0x80000000
 FILE_SHARE_READ     = 0x00000001
 FILE_SHARE_WRITE    = 0x00000002   # ← EPSTDS書き込み中でも読める
 OPEN_EXISTING       = 3
-INVALID_HANDLE      = -1   # INVALID_HANDLE_VALUE (Win32)
+INVALID_HANDLE      = ctypes.c_void_p(-1).value   # INVALID_HANDLE_VALUE (Win32)
 
 
 def _open_shared(path: Path) -> Optional[io.TextIOWrapper]:
@@ -184,7 +196,7 @@ def _open_shared(path: Path) -> Optional[io.TextIOWrapper]:
         0,
         None,
     )
-    if handle == INVALID_HANDLE:
+    if handle in (None, INVALID_HANDLE):
         return None
 
     # Win32 HANDLE → C ランタイム fd → Python ファイルオブジェクト
@@ -384,7 +396,7 @@ def _search_inbox_subdir(inbox_subdir: Path, message_id: str,
     since_ts = since.timestamp()
     try:
         entries = list(inbox_subdir.iterdir())
-    except PermissionError:
+    except OSError:
         return False
     for entry in entries:
         if not entry.is_file():
@@ -420,23 +432,30 @@ def inbox_msg_exists(inbox_dir: str, message_id: str,
     """
     target = f"{message_id}.MSG"
     base   = Path(inbox_dir)
-    if not base.exists():
+    try:
+        if not base.exists():
+            return False
+        user_dirs = [p for p in base.iterdir() if p.is_dir()]
+    except OSError:
         return False
 
-    for user_dir in base.iterdir():
-        if not user_dir.is_dir():
-            continue
+    for user_dir in user_dirs:
         # ── 直下: ファイル名で照合（高速）──────────────
-        if (user_dir / target).exists():
-            return True
+        try:
+            if (user_dir / target).exists():
+                return True
+        except OSError:
+            continue
 
     # ── INBOX サブフォルダ: 中身を厳密検索（直下で見つからない場合）──
     # 直下で見つからない場合のみINBOX検索を行う（パフォーマンス最適化）
-    for user_dir in base.iterdir():
-        if not user_dir.is_dir():
-            continue
+    for user_dir in user_dirs:
         inbox_sub = user_dir / "INBOX"
-        if inbox_sub.is_dir():
+        try:
+            has_inbox_subdir = inbox_sub.is_dir()
+        except OSError:
+            continue
+        if has_inbox_subdir:
             if _search_inbox_subdir(inbox_sub, message_id,
                                     since or datetime.min):
                 return True
@@ -683,8 +702,9 @@ class DeliveryChecker:
                 rec.recv_missing_logged = True
                 self.logger.info(
                     "recv_missing %s receivelogに354なし（ログ欠損）", msg_id)
-            # inbox未着信の場合はWARNING（アラート発報対象）
-            if not rec.inbox_seen:
+            # inbox未着信の場合はWARNING（アラート発報対象・初回のみ）
+            if not rec.inbox_seen and not rec.recv_alert_logged:
+                rec.recv_alert_logged = True
                 self.logger.warning(
                     "accept_finalize %s RECV_ALERT (inbox未着信・猶予超過)", msg_id)
 
@@ -904,6 +924,10 @@ def _setup_logger(name: str, path: str,
                   level: int = logging.DEBUG) -> logging.Logger:
     logger  = logging.getLogger(name)
     logger.setLevel(level)
+    logger.propagate = False
+    if logger.handlers:
+        return logger
+
     handler = logging.handlers.RotatingFileHandler(
         path,
         maxBytes    = Config.LOG_MAX_BYTES,
