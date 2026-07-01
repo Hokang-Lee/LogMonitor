@@ -479,10 +479,13 @@ class TailReader:
 
     def read_new_lines(self, path: Path) -> list[str]:
         key = str(path)
-        if not path.exists():
+        try:
+            if not path.exists():
+                return []
+            file_size = path.stat().st_size
+        except OSError:
             return []
 
-        file_size = path.stat().st_size
         offset    = self._offsets.get(key, 0)
 
         # ファイルが縮小 → ローテーション発生 → 先頭から
@@ -609,8 +612,8 @@ class DeliveryChecker:
           False → 配送失敗（X_MoveFile Failed）
           None  → 証跡なし
         """
-        target       = f"[{msg_id}]"
-        _other_id_re = re.compile(r'\[B\d+\]')
+        target_re    = re.compile(rf'\[{re.escape(msg_id)}(?:[-\w]+)?\]')
+        _other_id_re = re.compile(r'\[(B\d+)(?:[-\w]+)?\]')
         chunk        = 256 * 1024   # 256KB ずつ読む
         overlap      = 512          # chunk境界をまたぐ行を見逃さないための重複幅
 
@@ -631,11 +634,11 @@ class DeliveryChecker:
                         break
                     combined = prev_tail + block
                     for line in combined.splitlines():
-                        if target in line:
+                        if target_re.search(line):
                             in_block = True
                         elif in_block:
                             m = _other_id_re.search(line)
-                            if m and m.group() != target:
+                            if m and m.group(1) != msg_id:
                                 # 別IDブロック開始 → このIDの判定終了
                                 if success or failed:
                                     return success and not failed
