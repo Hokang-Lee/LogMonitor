@@ -245,6 +245,7 @@ class CycleStats:
     lag_delivery_warn: int = 0
     lag_delivery_alert: int = 0
     log_file_ok: int = 0
+    log_file_idle: int = 0
     log_file_warn: int = 0
     log_file_alert: int = 0
     log_file_missing: int = 0
@@ -259,6 +260,8 @@ class LogFileStatus:
     mtime_lag_sec: Optional[int] = None
     line_lag_sec: Optional[int] = None
     latest_line_ts: Optional[datetime] = None
+    previous_size: Optional[int] = None
+    size_changed: bool = False
     level: str = "missing"
 
 
@@ -874,18 +877,28 @@ class HealthMonitor:
 
 class LogFileLagMonitor:
 
+    _EXPECTED_GROUPS = (
+        frozenset(("acceptlog", "receivelog")),
+        frozenset(("inlog", "outlocallog", "senderlog")),
+    )
+
     def __init__(self, cfg: Config, logger: logging.Logger):
         self.cfg = cfg
         self.logger = logger
+        self._last_sizes: dict[str, int] = {}
 
     def check_all(self, now: datetime, stats: CycleStats) -> list[LogFileStatus]:
         statuses = [
             self._check_one(kind, now)
             for kind in self.cfg.LOG_FILE_MONITOR_KINDS
         ]
+        active_groups = self._active_groups(statuses)
         for status in statuses:
+            self._classify_status(status, active_groups)
             if status.level == "ok":
                 stats.log_file_ok += 1
+            elif status.level == "idle":
+                stats.log_file_idle += 1
             elif status.level == "warn":
                 stats.log_file_warn += 1
             elif status.level == "alert":
@@ -917,13 +930,11 @@ class LogFileLagMonitor:
         line_lag = None
         if latest_line_ts is not None:
             line_lag = max(0, int((now - latest_line_ts).total_seconds()))
-        effective_lag = max(mtime_lag, line_lag or 0)
-        if effective_lag >= self.cfg.LOG_WRITE_LAG_ALERT_SEC:
-            level = "alert"
-        elif effective_lag >= self.cfg.LOG_WRITE_LAG_WARN_SEC:
-            level = "warn"
-        else:
-            level = "ok"
+        previous_size = self._last_sizes.get(kind)
+        size_changed = (
+            previous_size is None or stat_result.st_size != previous_size
+        )
+        self._last_sizes[kind] = stat_result.st_size
         return LogFileStatus(
             kind=kind,
             path=path,
@@ -932,8 +943,48 @@ class LogFileLagMonitor:
             mtime_lag_sec=mtime_lag,
             line_lag_sec=line_lag,
             latest_line_ts=latest_line_ts,
-            level=level,
+            previous_size=previous_size,
+            size_changed=size_changed,
+            level="ok",
         )
+
+    def _active_groups(self, statuses: list[LogFileStatus]) -> set[frozenset[str]]:
+        active_groups: set[frozenset[str]] = set()
+        by_kind = {status.kind: status for status in statuses}
+        for group in self._EXPECTED_GROUPS:
+            if any(by_kind.get(kind) and by_kind[kind].size_changed
+                   for kind in group):
+                active_groups.add(group)
+        return active_groups
+
+    def _expected_group(self, kind: str) -> Optional[frozenset[str]]:
+        for group in self._EXPECTED_GROUPS:
+            if kind in group:
+                return group
+        return None
+
+    def _classify_status(self, status: LogFileStatus,
+                         active_groups: set[frozenset[str]]):
+        if not status.exists:
+            return
+        if status.previous_size is None or status.size_changed:
+            status.level = "ok"
+            return
+        expected_group = self._expected_group(status.kind)
+        if expected_group is None or expected_group not in active_groups:
+            status.level = "idle"
+            return
+
+        # line_lagは無通信でも伸びるため、警告判定には使わない。
+        # 同じ期待グループの他ログが増えている周期に、このログだけ
+        # 更新されない場合だけmtime_lagで「期待ログ停止」を判定する。
+        mtime_lag = status.mtime_lag_sec or 0
+        if mtime_lag >= self.cfg.LOG_WRITE_LAG_ALERT_SEC:
+            status.level = "alert"
+        elif mtime_lag >= self.cfg.LOG_WRITE_LAG_WARN_SEC:
+            status.level = "warn"
+        else:
+            status.level = "ok"
 
     def _latest_line_timestamp(self, kind: str, path: Path,
                                now: datetime) -> Optional[datetime]:
@@ -1608,11 +1659,12 @@ class DeliveryChecker:
             self._log_monitor_slow(cycle_sec, stats, 0, 0)
             self.logger.info(
                 "HEARTBEAT mode=file poll=%d cycle_sec=%.3f "
-                "log_file_ok=%d log_file_warn=%d log_file_alert=%d "
-                "log_file_missing=%d",
+                "log_file_ok=%d log_file_idle=%d log_file_warn=%d "
+                "log_file_alert=%d log_file_missing=%d",
                 self.cfg.POLL_INTERVAL_SEC,
                 cycle_sec,
                 stats.log_file_ok,
+                stats.log_file_idle,
                 stats.log_file_warn,
                 stats.log_file_alert,
                 stats.log_file_missing,
